@@ -303,6 +303,30 @@ jobs:
             - 这些是主线稳定内核，为 `Armbian`、`OpenWrt` 和 `FnNAS` 提供支持。
             - 适用于 `amlogic`，`rockchip`，`allwinner` 的大部分设备，具体可以参考各系统仓库首页的说明。
 
+      # GitHub 单仓库缓存上限 10GB，而一条内核 ccache 就有 1.7-4GB；key 里带源码
+      # hash 意味着上游每更新一次就新存一份，很快把配额挤满（实测已到 7.5GB）。
+      # 这里只保留本线最近 2 条，失败时仍有旧的可用。
+      - name: 清理本线的旧 ccache
+        if: ${{ env.PACKAGED_STATUS == 'success' && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver="${{ matrix.kernel_version }}"
+          tc="${{ inputs.kernel_toolchain || 'gcc' }}"
+          prefix="kernel-stable-${tc}-${ver}-"
+          keep=2
+          mapfile -t ids < <(gh api "repos/${{ github.repository }}/actions/caches?per_page=100" \
+              --jq ".actions_caches[] | select(.key | startswith(\"${prefix}\")) | [.created_at, .id] | @tsv" \
+              | sort -r | cut -f2)
+          total=${#ids[@]}
+          echo "本线（${ver}）缓存 ${total} 条，保留最近 ${keep} 条"
+          if [ "${total}" -le "${keep}" ]; then echo "无需清理"; exit 0; fi
+          for id in "${ids[@]:${keep}}"; do
+            echo "删除缓存 id=${id}"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/${id}" || true
+          done
+
       # 保留策略：每条线只留最近 KEEP 个版本（X.tar.gz 与 deb-X.tar.gz 成对处理）。
       # 上游内核约每周一个补丁版，不清理的话 Release 会无限增长（每版本约 215MB）。
       - name: Prune old kernel assets
