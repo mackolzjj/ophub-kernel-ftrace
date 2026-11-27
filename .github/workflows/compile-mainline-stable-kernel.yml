@@ -8,6 +8,9 @@ name: Compile mainline stable kernel
 
 on:
   repository_dispatch:
+  schedule:
+    # 每天 01:30 UTC = 09:30 北京时间；上游有新补丁版才编，否则直接跳过
+    - cron: "30 1 * * *"
   workflow_dispatch:
     inputs:
       kernel_source:
@@ -109,22 +112,55 @@ jobs:
   setup:
     runs-on: ubuntu-26.04-arm
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      needed: ${{ steps.resolve.outputs.needed }}
     steps:
-      - name: Set build matrix based on kernel_version input
-        id: set-matrix
+      - name: Resolve kernel versions to build
+        id: resolve
+        env:
+          # 关心的内核线；加线就加在这里
+          LINES: "6.12 6.18"
         run: |
-          if [[ "${{ inputs.kernel_version }}" == "all" ]]; then
-            MATRIX='{"include":[{"kernel_version":"5.10.y"},{"kernel_version":"5.15.y"},{"kernel_version":"6.1.y"},{"kernel_version":"6.6.y"},{"kernel_version":"6.12.y"},{"kernel_version":"6.18.y"}]}'
-          else
-            MATRIX='{"include":[{"kernel_version":"${{ inputs.kernel_version }}"}]}'
+          set -euo pipefail
+
+          # 手动 / repository_dispatch 触发：完全按 inputs 走，行为与以前一致
+          if [[ "${{ github.event_name }}" != "schedule" ]]; then
+            kv="${{ inputs.kernel_version }}"
+            [[ -n "$kv" ]] || kv="6.18.y"
+            if [[ "$kv" == "all" ]]; then
+              MATRIX='{"include":[{"kernel_version":"5.10.y"},{"kernel_version":"5.15.y"},{"kernel_version":"6.1.y"},{"kernel_version":"6.6.y"},{"kernel_version":"6.12.y"},{"kernel_version":"6.18.y"}]}'
+            else
+              MATRIX="{\"include\":[{\"kernel_version\":\"${kv}\"}]}"
+            fi
+            echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+            echo "needed=true"      >> "${GITHUB_OUTPUT}"
+            exit 0
           fi
-          echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+
+          # 定时触发：逐条线比对「上游 release 最新版本」与「本仓库 release 已有版本」
+          up=$(curl -fsSL https://api.github.com/repos/ophub/kernel/releases/tags/kernel_stable)
+          mine=$(curl -fsSL "https://api.github.com/repos/${{ github.repository }}/releases/tags/kernel_stable" || echo '{"assets":[]}')
+          inc=""
+          for v in ${LINES}; do
+            u=$(echo "$up"   | jq -r '.assets[].name' | grep -E "^${v//./\\.}\.[0-9]+\\.tar\\.gz$" | sort -V | tail -1 || true)
+            m=$(echo "$mine" | jq -r '.assets[].name' | grep -E "^${v//./\\.}\.[0-9]+\\.tar\\.gz$" | sort -V | tail -1 || true)
+            echo "  ${v}.y  上游=${u:-无}  本仓库=${m:-无}"
+            if [[ -n "$u" && "$u" != "$m" ]]; then
+              inc="${inc:+$inc,}{\"kernel_version\":\"${v}.y\"}"
+            fi
+          done
+          if [[ -n "$inc" ]]; then
+            echo "matrix={\"include\":[${inc}]}" >> "${GITHUB_OUTPUT}"
+            echo "needed=true"                      >> "${GITHUB_OUTPUT}"
+          else
+            echo "needed=false"                     >> "${GITHUB_OUTPUT}"
+          fi
 
   build:
     needs: setup
     runs-on: ubuntu-26.04-arm
-    if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    # 定时触发时 sender 不保证是仓库所有者，需单独放行；且只有检测到新版本才编
+    if: ${{ needs.setup.outputs.needed == 'true' && (github.event_name == 'schedule' || github.event.repository.owner.id == github.event.sender.id) }}
     permissions:
       contents: write
 
@@ -206,22 +242,46 @@ jobs:
           restore-keys: |
             kernel-stable-${{ inputs.kernel_toolchain }}-${{ matrix.kernel_version }}-
 
+      # B：每次编译前用上游最新 config 覆盖本仓库快照，再打上 honk 需要的 4 行改动。
+      # 这样内核源码和配置都跟上游走，fork 里不再需要维护整份 .config。
+      - name: Refresh kernel config from upstream + honk patches
+        id: kconfig
+        run: |
+          set -euo pipefail
+          ver="${{ matrix.kernel_version }}"; ver="${ver%.y}"
+          cfg="kernel-config/release/stable/config-${ver}"
+          [[ -f "$cfg" ]] || { echo "::error::$cfg 不存在"; exit 1; }
+          url="https://raw.githubusercontent.com/ophub/kernel/main/kernel-config/release/stable/config-${ver}"
+          if curl -fsSL --retry 3 "$url" -o "${cfg}.upstream"; then
+            mv -f "${cfg}.upstream" "$cfg"
+            echo "已用上游最新 config-${ver} 覆盖仓库快照：$(head -3 "$cfg" | tail -1)"
+          else
+            echo "::warning::取上游 config-${ver} 失败，继续使用仓库内快照"
+          fi
+          # honk 的 nfqueue staging 要求这几项内建（上游是 =m 或未开启）
+          for opt in NETFILTER_NETLINK NETFILTER_NETLINK_QUEUE NF_TABLES NFT_QUEUE; do
+            sed -i -E "s/^CONFIG_${opt}=m$/CONFIG_${opt}=y/" "$cfg"
+            sed -i -E "s/^# CONFIG_${opt} is not set$/CONFIG_${opt}=y/" "$cfg"
+            grep -qE "^CONFIG_${opt}=y$" "$cfg" || { echo "::error::${opt} 未能改成 =y"; exit 1; }
+          done
+          echo "honk 补丁已生效：$(grep -cE '^CONFIG_(NETFILTER_NETLINK|NETFILTER_NETLINK_QUEUE|NF_TABLES|NFT_QUEUE)=y$' "$cfg")/4 项 =y"
+
       - name: Compile the kernel [ ${{ matrix.kernel_version }} ]
         uses: ophub/amlogic-s9xxx-armbian@main
         if: ${{ steps.disk.outputs.status == 'success' && !cancelled() }}
         with:
           build_target: kernel
-          kernel_source: ${{ inputs.kernel_source }}
+          kernel_source: ${{ inputs.kernel_source || 'ophub' }}
           kernel_version: ${{ matrix.kernel_version }}
-          kernel_auto: ${{ inputs.kernel_auto }}
-          delete_source: ${{ inputs.delete_source }}
-          kernel_package: ${{ inputs.kernel_package }}
-          kernel_toolchain: ${{ inputs.kernel_toolchain }}
+          kernel_auto: ${{ inputs.kernel_auto || 'true' }}
+          delete_source: ${{ inputs.delete_source || 'true' }}
+          kernel_package: ${{ inputs.kernel_package || 'all' }}
+          kernel_toolchain: ${{ inputs.kernel_toolchain || 'gcc' }}
           kernel_sign: ${{ inputs.kernel_sign }}
-          kernel_config: ${{ inputs.kernel_config }}
-          ccache_clear: ${{ inputs.ccache_clear }}
+          kernel_config: ${{ inputs.kernel_config || 'kernel-config/release/stable' }}
+          ccache_clear: ${{ inputs.ccache_clear || 'false' }}
           docker_hostpath: /builder
-          docker_image: ophub/armbian-${{ inputs.docker_image }}:arm64
+          docker_image: ophub/armbian-${{ inputs.docker_image || 'resolute' }}:arm64
 
       - name: Upload Kernel to Release
         uses: ophub/upload-to-releases@main
