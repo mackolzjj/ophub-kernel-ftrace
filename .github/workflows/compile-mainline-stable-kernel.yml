@@ -242,7 +242,7 @@ jobs:
           restore-keys: |
             kernel-stable-${{ inputs.kernel_toolchain }}-${{ matrix.kernel_version }}-
 
-      # B：每次编译前用上游最新 config 覆盖本仓库快照，再打上 honk 需要的 7 项改动（+1 项派生）。
+      # B：每次编译前用上游最新 config 覆盖本仓库快照，再打上 honk 需要的 8 项改动（+1 项派生）。
       # 这样内核源码和配置都跟上游走，fork 里不再需要维护整份 .config。
       - name: Refresh kernel config from upstream + honk patches
         id: kconfig
@@ -264,7 +264,7 @@ jobs:
           # UDP receive-trace 回退使用（6.18 上游已有，6.12 上游没有）。
           # 硬性项：必须显式 =y，改不动就失败
           for opt in NETFILTER_NETLINK NETFILTER_NETLINK_QUEUE NF_TABLES NFT_QUEUE \
-                     NETKIT BPF_JIT_ALWAYS_ON FUNCTION_TRACER; do
+                     NETKIT BPF_JIT_ALWAYS_ON FUNCTION_TRACER DEBUG_INFO_BTF; do
             sed -i -E "s/^CONFIG_${opt}=m$/CONFIG_${opt}=y/" "$cfg"
             sed -i -E "s/^# CONFIG_${opt} is not set$/CONFIG_${opt}=y/" "$cfg"
             grep -qE "^CONFIG_${opt}=y$" "$cfg" || { echo "::error::${opt} 未能改成 =y"; exit 1; }
@@ -277,7 +277,7 @@ jobs:
             echo "CONFIG_DYNAMIC_FTRACE=y" >> "$cfg"
             echo "::warning::DYNAMIC_FTRACE 不来自上游 config，已追加一行，实际以内核编译后的 olddefconfig 为准"
           fi
-          echo "honk 硬性补丁：$(grep -cE '^CONFIG_(NETFILTER_NETLINK|NETFILTER_NETLINK_QUEUE|NF_TABLES|NFT_QUEUE|NETKIT|BPF_JIT_ALWAYS_ON|FUNCTION_TRACER)=y$' "$cfg")/7 项 =y；DYNAMIC_FTRACE=$(grep -cE '^CONFIG_DYNAMIC_FTRACE=y$' "$cfg")（派生项）"
+          echo "honk 硬性补丁：$(grep -cE '^CONFIG_(NETFILTER_NETLINK|NETFILTER_NETLINK_QUEUE|NF_TABLES|NFT_QUEUE|NETKIT|BPF_JIT_ALWAYS_ON|FUNCTION_TRACER|DEBUG_INFO_BTF)=y$' "$cfg")/8 项 =y；DYNAMIC_FTRACE=$(grep -cE '^CONFIG_DYNAMIC_FTRACE=y$' "$cfg")（派生项）"
 
       - name: Compile the kernel [ ${{ matrix.kernel_version }} ]
         uses: ophub/amlogic-s9xxx-armbian@main
