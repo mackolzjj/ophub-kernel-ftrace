@@ -242,7 +242,7 @@ jobs:
           restore-keys: |
             kernel-stable-${{ inputs.kernel_toolchain }}-${{ matrix.kernel_version }}-
 
-      # B：每次编译前用上游最新 config 覆盖本仓库快照，再打上 honk 需要的 6 行改动。
+      # B：每次编译前用上游最新 config 覆盖本仓库快照，再打上 honk 需要的 8 行改动。
       # 这样内核源码和配置都跟上游走，fork 里不再需要维护整份 .config。
       - name: Refresh kernel config from upstream + honk patches
         id: kconfig
@@ -260,13 +260,15 @@ jobs:
           fi
           # honk 的 nfqueue staging 要求前四项内建（上游是 =m 或未开启）；
           # NETKIT / BPF_JIT_ALWAYS_ON 为可选项：前者让 honk 用 netkit 替代 veth，
-          # 后者移除 BPF 解释器。上游默认关闭，这里一并打开。
-          for opt in NETFILTER_NETLINK NETFILTER_NETLINK_QUEUE NF_TABLES NFT_QUEUE NETKIT BPF_JIT_ALWAYS_ON; do
+          # 后者移除 BPF 解释器；FUNCTION_TRACER/DYNAMIC_FTRACE 供 native-api 的
+          # UDP receive-trace 回退使用（6.18 上游已有，6.12 上游没有）。
+          for opt in NETFILTER_NETLINK NETFILTER_NETLINK_QUEUE NF_TABLES NFT_QUEUE \
+            NETKIT BPF_JIT_ALWAYS_ON FUNCTION_TRACER DYNAMIC_FTRACE; do
             sed -i -E "s/^CONFIG_${opt}=m$/CONFIG_${opt}=y/" "$cfg"
             sed -i -E "s/^# CONFIG_${opt} is not set$/CONFIG_${opt}=y/" "$cfg"
             grep -qE "^CONFIG_${opt}=y$" "$cfg" || { echo "::error::${opt} 未能改成 =y"; exit 1; }
           done
-          echo "honk 补丁已生效：$(grep -cE '^CONFIG_(NETFILTER_NETLINK|NETFILTER_NETLINK_QUEUE|NF_TABLES|NFT_QUEUE|NETKIT|BPF_JIT_ALWAYS_ON)=y$' "$cfg")/6 项 =y"
+          echo "honk 补丁已生效：$(grep -cE '^CONFIG_(NETFILTER_NETLINK|NETFILTER_NETLINK_QUEUE|NF_TABLES|NFT_QUEUE|NETKIT|BPF_JIT_ALWAYS_ON|FUNCTION_TRACER|DYNAMIC_FTRACE)=y$' "$cfg")/8 项 =y"
 
       - name: Compile the kernel [ ${{ matrix.kernel_version }} ]
         uses: ophub/amlogic-s9xxx-armbian@main
